@@ -4,6 +4,7 @@
   "version": "1.0.0",
   "description": "Killers Bot - a private, all-in-one Discord bot (moderation, economy, tickets, leveling, antinuke, AI chat).",
   "type": "module",
+  "main": "index.js",
   "engines": {
     "node": ">=22.5.0"
   },

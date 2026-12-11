@@ -64,7 +64,10 @@ Logs (startup, command usage, errors) print to the console automatically.
    as the runtime version if your host offers a choice.
 3. Set the environment variables (`SECRET_BOT_KEY`, `ALLOWED_GUILD_IDS`, optional
    `GEMINI_API_KEY`) in the host's panel.
-4. Start command / build: the host runs `npm install` then `npm start`.
+4. Start command: the host runs `npm install` then starts the bot. If the host uses
+   the common Pterodactyl/Wispbyte default startup (`node index.js`, `JS_FILE=index.js`),
+   that works too — `index.js` is a small shim that loads `server.ts` via tsx.
+   Alternatively set the startup command to `npm start`.
 5. Watch the host console — Killers Bot logs its startup and activity there.
 
 Data (economy balances, levels, tickets, settings, ...) is stored in a local SQLite
