@@ -15,7 +15,7 @@ import {
   ComponentType,
   version as discordJsVersion
 } from "discord.js";
-import Database from "better-sqlite3";
+import { DatabaseSync } from "node:sqlite";
 import path from "path";
 import { GoogleGenAI } from "@google/genai";
 import { fileURLToPath } from "url";
@@ -59,7 +59,8 @@ function isAllowedGuild(guildId: string | null | undefined): boolean {
 console.log(`[${BOT_NAME}] Private mode: active only in server(s): ${[...ALLOWED_GUILD_IDS].join(", ")}`);
 
 // --- Database (auto-created on first run; keep bot_data.db out of git) ---
-const db = new Database(path.join(__dirname, "bot_data.db"));
+// Uses Node's built-in SQLite (node:sqlite) - no native module to compile on any host.
+const db = new DatabaseSync(path.join(__dirname, "bot_data.db"));
 db.exec(`
   CREATE TABLE IF NOT EXISTS economy (
     user_id TEXT,

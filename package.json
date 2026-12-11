@@ -5,7 +5,7 @@
   "description": "Killers Bot - a private, all-in-one Discord bot (moderation, economy, tickets, leveling, antinuke, AI chat).",
   "type": "module",
   "engines": {
-    "node": ">=18"
+    "node": ">=22.5.0"
   },
   "scripts": {
     "start": "tsx server.ts",
@@ -14,7 +14,6 @@
   },
   "dependencies": {
     "@google/genai": "^1.29.0",
-    "better-sqlite3": "^12.4.1",
     "discord.js": "^14.25.1",
     "dotenv": "^17.2.3",
     "tsx": "^4.21.0"

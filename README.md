@@ -46,7 +46,7 @@ server icon → **Copy Server ID**.
 
 ## Run locally
 
-**Prerequisites:** Node.js 18+
+**Prerequisites:** Node.js 22.5+ (the bot uses Node's built-in SQLite, so there are no native modules to compile)
 
 ```bash
 npm install
@@ -60,7 +60,8 @@ Logs (startup, command usage, errors) print to the console automatically.
 
 1. Push this repo to GitHub (`git push` — `.env` and `bot_data.db` are gitignored,
    so no secrets are ever committed).
-2. Create a new service/app on your host from the repo.
+2. Create a new service/app on your host from the repo, and select **Node.js 22+**
+   as the runtime version if your host offers a choice.
 3. Set the environment variables (`SECRET_BOT_KEY`, `ALLOWED_GUILD_IDS`, optional
    `GEMINI_API_KEY`) in the host's panel.
 4. Start command / build: the host runs `npm install` then `npm start`.
