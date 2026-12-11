@@ -1,0 +1,26 @@
+{
+  "name": "killers-bot",
+  "private": true,
+  "version": "1.0.0",
+  "description": "Killers Bot - a private, all-in-one Discord bot (moderation, economy, tickets, leveling, antinuke, AI chat).",
+  "type": "module",
+  "engines": {
+    "node": ">=18"
+  },
+  "scripts": {
+    "start": "tsx server.ts",
+    "dev": "tsx server.ts",
+    "lint": "tsc --noEmit"
+  },
+  "dependencies": {
+    "@google/genai": "^1.29.0",
+    "better-sqlite3": "^12.4.1",
+    "discord.js": "^14.25.1",
+    "dotenv": "^17.2.3",
+    "tsx": "^4.21.0"
+  },
+  "devDependencies": {
+    "@types/node": "^22.14.0",
+    "typescript": "~5.8.2"
+  }
+}

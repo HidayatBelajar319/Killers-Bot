@@ -1,0 +1,79 @@
+# Killers Bot
+
+A **private**, all-in-one Discord bot: moderation, economy + shop, leveling, tickets,
+welcome/leave messages, antinuke, fun/interaction commands, and optional AI chat.
+
+It is a single headless Node.js process — there is **no web dashboard and no localhost
+settings page**. You configure it once through environment variables (`.env`), deploy it
+to a Discord-bot hosting website, and watch it run from the host's console logs.
+
+## Private servers only
+
+Killers Bot only works in the servers listed in `ALLOWED_GUILD_IDS`:
+
+- On startup it logs in, registers its slash commands **only** in those servers, and
+  leaves every other server it is invited to.
+- Every event handler (messages, interactions, joins, antinuke, tickets, ...) ignores
+  guilds that are not on the list.
+
+## Configuration (`.env`)
+
+Copy `.env.example` to `.env` and fill it in. On a hosting site, enter the same values
+in the host's **environment variables / secrets panel** instead (or upload `.env` if your
+host supports files).
+
+| Variable | Required | Description |
+|---|---|---|
+| `SECRET_BOT_KEY` | Yes | Your Discord bot token. (`DISCORD_TOKEN` also works as an alias.) |
+| `ALLOWED_GUILD_IDS` | Yes | Comma-separated Discord server ID(s) the bot may run in. |
+| `GEMINI_API_KEY` | No | Google Gemini key for AI chat. Empty = AI chat disabled. |
+
+Note: `.env` syntax uses `=` — `SECRET_BOT_KEY=your_token` — **not** a colon.
+
+### Getting your server ID
+
+Discord Settings → Advanced → turn on **Developer Mode**, then right-click your
+server icon → **Copy Server ID**.
+
+### Discord Developer Portal setup
+
+1. Create/open your application at <https://discord.com/developers/applications>.
+2. Bot page: copy/reset the token → put it in `SECRET_BOT_KEY`. If your old token was
+   ever committed to git or stored in this project's old `bot_data.db`, **reset it** —
+   treat it as compromised.
+3. Enable **Privileged Gateway Intents**: Server Members Intent + Message Content Intent.
+4. Invite the bot to your server with the `bot` and `applications.commands` scopes.
+
+## Run locally
+
+**Prerequisites:** Node.js 18+
+
+```bash
+npm install
+# fill in .env (see above)
+npm start
+```
+
+Logs (startup, command usage, errors) print to the console automatically.
+
+## Deploy to a bot hosting website
+
+1. Push this repo to GitHub (`git push` — `.env` and `bot_data.db` are gitignored,
+   so no secrets are ever committed).
+2. Create a new service/app on your host from the repo.
+3. Set the environment variables (`SECRET_BOT_KEY`, `ALLOWED_GUILD_IDS`, optional
+   `GEMINI_API_KEY`) in the host's panel.
+4. Start command / build: the host runs `npm install` then `npm start`.
+5. Watch the host console — Killers Bot logs its startup and activity there.
+
+Data (economy balances, levels, tickets, settings, ...) is stored in a local SQLite
+file, `bot_data.db`, which is created automatically on first run. It is gitignored;
+note that free hosts may wipe it on redeploy.
+
+## Commands
+
+Run `/help` in Discord for the in-bot help pages. Highlights: `/ping`, `/kick`, `/ban`,
+`/clear`, `/warn`, `/daily`, `/work`, `/balance`, `/shop`, `/buy`, `/rank`,
+`/leaderboard`, `/ticket-setup`, `/antinuke setup`, `/setwelcomechannel`,
+`/togglewelcome`, `/ai-toggle`, plus fun/interaction commands (`/hug`, `/joke`,
+`/8ball`, ...) and more.
