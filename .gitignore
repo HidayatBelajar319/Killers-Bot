@@ -11,3 +11,4 @@ coverage/
 *.db-journal
 *.db-wal
 *.db-shm
+start.bat
