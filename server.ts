@@ -375,6 +375,8 @@ const client = new Client({
 
 client.once(Events.ClientReady, async (c) => {
   console.log(`[Killers Bot] Ready! Logged in as ${c.user.tag}`);
+  const currentGuilds = [...c.guilds.cache.values()];
+  console.log(`[Killers Bot] Currently in ${currentGuilds.length} server(s): ${currentGuilds.map((g) => `${g.name} (${g.id})`).join(', ') || '(none - invite the bot using an OAuth2 invite link)'}`);
   for (const guildId of ALLOWED_GUILD_IDS) {
     const guild = c.guilds.cache.get(guildId);
     if (guild) {
