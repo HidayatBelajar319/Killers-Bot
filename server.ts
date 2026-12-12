@@ -181,6 +181,36 @@ db.exec(`
     id INTEGER PRIMARY KEY CHECK (id = 1),
     ai_chat_enabled INTEGER DEFAULT 1
   );
+  CREATE TABLE IF NOT EXISTS guild_logs (
+    guild_id TEXT PRIMARY KEY,
+    channel_id TEXT
+  );
+  CREATE TABLE IF NOT EXISTS announcements (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    guild_id TEXT,
+    channel_id TEXT,
+    message_id TEXT,
+    title TEXT,
+    content TEXT,
+    author_id TEXT,
+    created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+    updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
+  );
+  CREATE TABLE IF NOT EXISTS ai_channels (
+    guild_id TEXT,
+    channel_id TEXT,
+    PRIMARY KEY (guild_id, channel_id)
+  );
+  CREATE TABLE IF NOT EXISTS ai_settings (
+    guild_id TEXT PRIMARY KEY,
+    instructions TEXT,
+    fallback_api_key TEXT
+  );
+  CREATE TABLE IF NOT EXISTS ticket_tag_settings (
+    guild_id TEXT PRIMARY KEY,
+    role_id TEXT,
+    user_id TEXT
+  );
 `);
 db.prepare("INSERT OR IGNORE INTO bot_settings (id, ai_chat_enabled) VALUES (1, 1)").run();
 let aiChatEnabled = (db.prepare("SELECT ai_chat_enabled FROM bot_settings WHERE id = 1").get() as any)?.ai_chat_enabled === 1;
@@ -192,6 +222,39 @@ function getAI(apiKey: string) {
     aiInstances.set(apiKey, new GoogleGenAI({ apiKey }));
   }
   return aiInstances.get(apiKey)!;
+}
+
+// --- Migrations + feature helpers ---
+function ensureColumn(table: string, column: string, ddl: string) {
+  const cols = db.prepare(`PRAGMA table_info(${table})`).all() as any[];
+  if (!cols.some((c) => c.name === column)) {
+    db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${ddl}`);
+  }
+}
+ensureColumn("tickets", "claimed_by", "TEXT");
+
+async function sendGuildLog(guildId: string | null | undefined, content: string) {
+  if (!guildId) return;
+  try {
+    const row = db.prepare("SELECT channel_id FROM guild_logs WHERE guild_id = ?").get(guildId) as any;
+    if (!row?.channel_id) return;
+    const ch = await client.channels.fetch(row.channel_id).catch(() => null) as any;
+    if (ch && ch.isTextBased()) {
+      await ch.send({ content: content.slice(0, 1900) }).catch(() => {});
+    }
+  } catch {}
+}
+
+async function pingTicketTags(channel: any, guildId: string) {
+  try {
+    const t = db.prepare("SELECT role_id, user_id FROM ticket_tag_settings WHERE guild_id = ?").get(guildId) as any;
+    const parts: string[] = [];
+    if (t?.role_id) parts.push(`<@&${t.role_id}>`);
+    if (t?.user_id) parts.push(`<@${t.user_id}>`);
+    if (parts.length) {
+      await channel.send({ content: `${parts.join(" ")} — new ticket created!` }).catch(() => {});
+    }
+  } catch {}
 }
 
 const nukeCounters = new Map<string, { [userId: string]: { [action: string]: number } }>();
@@ -336,6 +399,26 @@ const commandDefinitions: any[] = [
   // Info
   new SlashCommandBuilder().setName('help').setDescription('Show all commands'),
   new SlashCommandBuilder().setName('stats').setDescription('Show bot statistics'),
+  new SlashCommandBuilder().setName('setup').setDescription('Bot setup commands').setDefaultMemberPermissions(PermissionFlagsBits.Administrator)
+    .addSubcommand(s => s.setName('logs').setDescription('Send bot logs to a channel').addChannelOption(o => o.setName('channel').setDescription('The logs channel').setRequired(true)))
+    .addSubcommand(s => s.setName('logs-off').setDescription('Disable the logs channel')),
+  new SlashCommandBuilder().setName('announcement').setDescription('Announcement commands')
+    .addSubcommand(s => s.setName('help').setDescription('Get information about the announcement commands'))
+    .addSubcommand(s => s.setName('create').setDescription('Create an announcement').addChannelOption(o => o.setName('channel').setDescription('Channel to post the announcement in').setRequired(true)).addStringOption(o => o.setName('message').setDescription('Announcement message').setRequired(true)).addStringOption(o => o.setName('title').setDescription('Optional announcement title')))
+    .addSubcommand(s => s.setName('edit').setDescription('Edit an announcement').addIntegerOption(o => o.setName('id').setDescription('Announcement ID').setRequired(true)).addStringOption(o => o.setName('message').setDescription('New announcement message').setRequired(true)).addStringOption(o => o.setName('title').setDescription('Optional new title')))
+    .addSubcommand(s => s.setName('getid').setDescription('Get the ID of an announcement (leave empty to list recent ones)').addStringOption(o => o.setName('message').setDescription('Message ID or link (optional)'))),
+  new SlashCommandBuilder().setName('tickets').setDescription('Ticket system commands')
+    .addSubcommand(s => s.setName('create').setDescription('Create a ticket').addStringOption(o => o.setName('reason').setDescription('Optional reason for the ticket')))
+    .addSubcommand(s => s.setName('close').setDescription('Close the current ticket'))
+    .addSubcommand(s => s.setName('claim').setDescription('Claim the current ticket (staff)'))
+    .addSubcommand(s => s.setName('add').setDescription('Add a user to the current ticket').addUserOption(o => o.setName('user').setDescription('The user to add').setRequired(true)))
+    .addSubcommand(s => s.setName('tag').setDescription('Set who gets pinged when a ticket is created (admin)').addRoleOption(o => o.setName('role').setDescription('Role to ping')).addUserOption(o => o.setName('user').setDescription('User to ping')).addBooleanOption(o => o.setName('clear').setDescription('Clear the current tag settings')))
+    .addSubcommand(s => s.setName('information').setDescription('Get information/help about tickets commands')),
+  new SlashCommandBuilder().setName('ai').setDescription('AI chat commands').setDefaultMemberPermissions(PermissionFlagsBits.Administrator)
+    .addSubcommand(s => s.setName('setupchannel').setDescription('Enable AI chat in a specific channel').addChannelOption(o => o.setName('channel').setDescription('The channel').setRequired(true)))
+    .addSubcommand(s => s.setName('removechannel').setDescription('Disable AI chat in a channel').addChannelOption(o => o.setName('channel').setDescription('The channel').setRequired(true)))
+    .addSubcommand(s => s.setName('personalise').setDescription('Set the AI system instructions/personality for this server').addStringOption(o => o.setName('instructions').setDescription('How the AI should behave').setRequired(true)))
+    .addSubcommand(s => s.setName('fallback-api').setDescription('Set a fallback Gemini API key for this server').addStringOption(o => o.setName('key').setDescription('Your Google Gemini API key').setRequired(true))),
   new SlashCommandBuilder().setName('ai-toggle').setDescription('Toggle AI chat feature').addBooleanOption(o => o.setName('enabled').setDescription('Enable or disable AI chat').setRequired(true)).setDefaultMemberPermissions(PermissionFlagsBits.Administrator),
 ];
 
@@ -528,14 +611,19 @@ client.on(Events.MessageCreate, async (message) => {
   }
 
 
-  if (aiChatEnabled && GEMINI_API_KEY) {
+  // AI is OFF by default: it only replies in channels registered with /ai setupchannel.
+  const aiChannelRow = db.prepare("SELECT channel_id FROM ai_channels WHERE guild_id = ? AND channel_id = ?").get(message.guild.id, message.channel.id) as any;
+  const aiGuildSettings = db.prepare("SELECT instructions, fallback_api_key FROM ai_settings WHERE guild_id = ?").get(message.guild.id) as any;
+  const effectiveAiKey = GEMINI_API_KEY || aiGuildSettings?.fallback_api_key || "";
+
+  if (aiChatEnabled && aiChannelRow && effectiveAiKey) {
     try {
-      const ai = getAI(GEMINI_API_KEY);
+      const ai = getAI(effectiveAiKey);
       const response = await ai.models.generateContent({
         model: model,
         contents: message.content,
         config: {
-          systemInstruction: "Your name is Killers Bot. You are a friendly, helpful person chatting in a Discord server. Keep your responses natural, concise, and human-like. Don't use too many emojis.",
+          systemInstruction: aiGuildSettings?.instructions || "Your name is Killers Bot. You are a friendly, helpful person chatting in a Discord server. Keep your responses natural, concise, and human-like. Don't use too many emojis.",
         }
       });
 
@@ -553,6 +641,8 @@ client.on(Events.InteractionCreate, async (interaction) => {
   if (interaction.isButton()) {
     const { customId, guild, user } = interaction;
     if (customId === 'open_ticket' || customId === 'open_middleman_ticket') {
+      // Acknowledge immediately: Discord expires interactions after ~3s (error 10062)
+      await interaction.deferReply({ ephemeral: true });
       const isMiddleman = customId === 'open_middleman_ticket';
       const settings = db.prepare("SELECT * FROM ticket_settings WHERE guild_id = ?").get(guild!.id) as any || {};
       
@@ -578,6 +668,7 @@ client.on(Events.InteractionCreate, async (interaction) => {
         .setFooter({ text: `Ticket ID: ${ticketNum}` });
 
       await channel?.send({ content: `<@${user.id}> ${settings.staff_role_id ? `<@&${settings.staff_role_id}>` : ""}`, embeds: [embed] });
+      if (channel) await pingTicketTags(channel, guild!.id);
 
       if (isMiddleman) {
         const panel = db.prepare("SELECT middleman_role_id FROM ticket_panels WHERE guild_id = ? ORDER BY id DESC LIMIT 1").get(guild!.id) as any;
@@ -588,7 +679,7 @@ client.on(Events.InteractionCreate, async (interaction) => {
       }
 
       db.prepare("INSERT INTO tickets (guild_id, user_id, channel_id) VALUES (?, ?, ?)").run(guild?.id, user.id, channel?.id);
-      await interaction.reply({ content: `Ticket created: ${channel}`, ephemeral: true });
+      await interaction.followUp({ content: `Ticket created: ${channel}`, ephemeral: true });
 
       // Log ticket creation
       if (settings.log_channel_id) {
@@ -715,6 +806,7 @@ client.on(Events.InteractionCreate, async (interaction) => {
         .setTimestamp();
       await interaction.reply({ embeds: [embed] });
     } else if (commandName === 'ticket-open') {
+      await interaction.deferReply({ ephemeral: true });
       const channel = await guild?.channels.create({
         name: `ticket-${user.username}`,
         type: 0, // Text channel
@@ -724,7 +816,8 @@ client.on(Events.InteractionCreate, async (interaction) => {
         ]
       });
       db.prepare("INSERT INTO tickets (guild_id, user_id, channel_id) VALUES (?, ?, ?)").run(guild?.id, user.id, channel?.id);
-      await interaction.reply({ content: `Ticket created: ${channel}`, ephemeral: true });
+      if (channel) await pingTicketTags(channel, guild!.id);
+      await interaction.followUp({ content: `Ticket created: ${channel}`, ephemeral: true });
     } else if (commandName === 'ticket-close') {
       const row = db.prepare("SELECT * FROM tickets WHERE channel_id = ?").get(interaction.channelId) as any;
       if (!row) return interaction.reply("This is not a ticket channel.");
@@ -1235,7 +1328,7 @@ client.on(Events.InteractionCreate, async (interaction) => {
           .setColor(0x5865F2),
         new EmbedBuilder()
           .setTitle('⚙️ Utility & Misc Commands')
-          .setDescription('`/serverinfo`, `/userinfo`, `/avatar`, `/uptime`, `/invite`, `/poll`, `/msg`, `/ai-toggle`, `/stats`')
+          .setDescription('`/serverinfo`, `/userinfo`, `/avatar`, `/uptime`, `/invite`, `/poll`, `/msg`, `/ai-toggle`, `/stats`, `/setup logs`, `/announcement help/create/edit/getid`, `/tickets information/create/close/claim/add/tag`, `/ai setupchannel/personalise/fallback-api`')
           .addFields(
             { name: 'Details', value: 'Useful tools and information about the bot and server.' }
           )
@@ -1492,13 +1585,204 @@ client.on(Events.InteractionCreate, async (interaction) => {
       aiChatEnabled = enabled;
       db.prepare("UPDATE bot_settings SET ai_chat_enabled = ? WHERE id = 1").run(enabled ? 1 : 0);
       await interaction.reply(`AI Chat has been ${enabled ? 'enabled' : 'disabled'}.`);
+    } else if (commandName === 'setup') {
+      const sub = options.getSubcommand();
+      if (sub === 'logs') {
+        const logChannel = options.getChannel('channel') as any;
+        if (!logChannel || !logChannel.isTextBased?.()) return interaction.reply({ content: 'Please choose a text channel.', ephemeral: true });
+        db.prepare("INSERT INTO guild_logs (guild_id, channel_id) VALUES (?, ?) ON CONFLICT(guild_id) DO UPDATE SET channel_id = excluded.channel_id").run(guild?.id, logChannel.id);
+        await interaction.reply({ content: `Bot logs will now be sent to ${logChannel}.`, ephemeral: true });
+        await sendGuildLog(guild?.id, `[Killers Bot] Logs channel set to #${logChannel.name} by ${user.tag}.`);
+      } else if (sub === 'logs-off') {
+        db.prepare("DELETE FROM guild_logs WHERE guild_id = ?").run(guild?.id);
+        await interaction.reply({ content: 'Bot logs channel disabled.', ephemeral: true });
+      }
+    } else if (commandName === 'announcement') {
+      const sub = options.getSubcommand();
+      const isAdmin = interaction.memberPermissions?.has(PermissionFlagsBits.Administrator);
+      if (sub === 'help') {
+        const embed = new EmbedBuilder()
+          .setTitle('📢 Announcement Commands')
+          .setDescription('Create, edit and look up announcements posted by the bot.')
+          .addFields(
+            { name: '/announcement create', value: 'Create an announcement in a channel (admin). The bot replies with the announcement ID — keep it for editing later.', inline: false },
+            { name: '/announcement edit', value: 'Edit an announcement by its ID with a new message (admin).', inline: false },
+            { name: '/announcement getid', value: 'Get an announcement ID from a message ID/link, or list the latest announcements when left empty.', inline: false }
+          ).setColor(0x5865F2).setFooter({ text: DEVELOPER_FOOTER });
+        await interaction.reply({ embeds: [embed], ephemeral: true });
+      } else if (sub === 'create') {
+        if (!isAdmin) return interaction.reply({ content: 'Only administrators can create announcements.', ephemeral: true });
+        const annChannel = options.getChannel('channel') as any;
+        const annMessage = options.getString('message')!;
+        const annTitle = options.getString('title');
+        if (!annChannel || !annChannel.isTextBased?.()) return interaction.reply({ content: 'Please choose a text channel.', ephemeral: true });
+        await interaction.deferReply({ ephemeral: true });
+        const insertInfo: any = db.prepare("INSERT INTO announcements (guild_id, channel_id, message_id, title, content, author_id) VALUES (?, ?, ?, ?, ?, ?)").run(guild?.id, annChannel.id, '', annTitle || '📢 Announcement', annMessage, user.id);
+        const annId = Number(insertInfo.lastInsertRowid);
+        const embed = new EmbedBuilder()
+          .setTitle(annTitle || '📢 Announcement')
+          .setDescription(annMessage)
+          .setColor(0x5865F2)
+          .setFooter({ text: `Announcement #${annId} • by ${user.tag}` })
+          .setTimestamp();
+        const sent = await annChannel.send({ embeds: [embed] });
+        db.prepare("UPDATE announcements SET message_id = ? WHERE id = ?").run(sent.id, annId);
+        await interaction.followUp({ content: `Announcement created in ${annChannel} — ID: **${annId}**`, ephemeral: true });
+        await sendGuildLog(guild?.id, `[Killers Bot] Announcement #${annId} created in #${annChannel.name} by ${user.tag}.`);
+      } else if (sub === 'edit') {
+        if (!isAdmin) return interaction.reply({ content: 'Only administrators can edit announcements.', ephemeral: true });
+        const annId = options.getInteger('id')!;
+        const newMessage = options.getString('message')!;
+        const newTitle = options.getString('title');
+        const row = db.prepare("SELECT * FROM announcements WHERE id = ? AND guild_id = ?").get(annId, guild?.id) as any;
+        if (!row) return interaction.reply({ content: `Announcement **#${annId}** not found in this server. Use \`/announcement getid\` to list recent announcements.`, ephemeral: true });
+        const annChannel = await client.channels.fetch(row.channel_id).catch(() => null) as any;
+        if (!annChannel || !annChannel.isTextBased?.()) return interaction.reply({ content: 'The original announcement channel no longer exists.', ephemeral: true });
+        const existing = await annChannel.messages.fetch(row.message_id).catch(() => null);
+        if (!existing) return interaction.reply({ content: 'The original announcement message could not be found (it may have been deleted).', ephemeral: true });
+        const embed = new EmbedBuilder()
+          .setTitle(newTitle || row.title || '📢 Announcement')
+          .setDescription(newMessage)
+          .setColor(0x5865F2)
+          .setFooter({ text: `Announcement #${annId} • by ${row.author_id ? `<@${row.author_id}>` : 'Killers Bot'}` })
+          .setTimestamp();
+        await existing.edit({ embeds: [embed] });
+        db.prepare("UPDATE announcements SET content = ?, title = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?").run(newMessage, newTitle || row.title, annId);
+        await interaction.reply({ content: `Announcement **#${annId}** updated in ${annChannel}.`, ephemeral: true });
+      } else if (sub === 'getid') {
+        const lookup = options.getString('message');
+        if (lookup) {
+          const parsed = lookup.split('/').pop()?.replace(/\D/g, '') || '';
+          const row = db.prepare("SELECT * FROM announcements WHERE guild_id = ? AND message_id = ?").get(guild?.id, parsed) as any;
+          if (!row) return interaction.reply({ content: 'No announcement found for that message in this server.', ephemeral: true });
+          return interaction.reply({ content: `That message is announcement **#${row.id}** in <#${row.channel_id}>. Use \`/announcement edit id:${row.id} message:<new text>\` to edit it.`, ephemeral: true });
+        }
+        const rows = db.prepare("SELECT * FROM announcements WHERE guild_id = ? ORDER BY id DESC LIMIT 10").all(guild?.id) as any[];
+        if (rows.length === 0) return interaction.reply({ content: 'No announcements have been created in this server yet. Use `/announcement create` to make one.', ephemeral: true });
+        const embed = new EmbedBuilder()
+          .setTitle('📢 Recent Announcements')
+          .setDescription(rows.map((r) => `**#${r.id}** in <#${r.channel_id}> — "${(r.content || '').slice(0, 80)}..."`).join('\n'))
+          .setColor(0x5865F2).setFooter({ text: DEVELOPER_FOOTER });
+        await interaction.reply({ embeds: [embed], ephemeral: true });
+      }
+    } else if (commandName === 'tickets') {
+      const sub = options.getSubcommand();
+      const ticketRow = db.prepare("SELECT * FROM tickets WHERE channel_id = ?").get(interaction.channelId) as any;
+      if (sub === 'information') {
+        const embed = new EmbedBuilder()
+          .setTitle('🎫 Ticket Commands')
+          .addFields(
+            { name: '/tickets create [reason]', value: 'Open a new support ticket (optionally with a reason).', inline: false },
+            { name: '/tickets close', value: 'Close the current ticket (staff, creator, or claimer). The channel is deleted after 5 seconds.', inline: false },
+            { name: '/tickets claim', value: 'Claim the current ticket (staff). Renames the channel and records who claimed it.', inline: false },
+            { name: '/tickets add user:@user', value: 'Add a user to the current ticket channel.', inline: false },
+            { name: '/tickets tag role:@role user:@user', value: 'Set which role/user gets pinged whenever a ticket is created (admin). Use `clear:true` to remove.', inline: false }
+          ).setColor(0x5865F2).setFooter({ text: DEVELOPER_FOOTER });
+        await interaction.reply({ embeds: [embed], ephemeral: true });
+      } else if (sub === 'create') {
+        await interaction.deferReply({ ephemeral: true });
+        const reason = options.getString('reason');
+        const settings = db.prepare("SELECT * FROM ticket_settings WHERE guild_id = ?").get(guild!.id) as any || {};
+        db.prepare("INSERT OR IGNORE INTO ticket_settings (guild_id) VALUES (?)").run(guild!.id);
+        db.prepare("UPDATE ticket_settings SET ticket_count = ticket_count + 1 WHERE guild_id = ?").run(guild!.id);
+        const ticketNum = (settings.ticket_count || 0) + 1;
+        const channel = await guild?.channels.create({
+          name: `ticket-${ticketNum.toString().padStart(4, '0')}`,
+          parent: settings.category_id || null,
+          type: 0,
+          permissionOverwrites: [
+            { id: guild!.roles.everyone, deny: [PermissionFlagsBits.ViewChannel] },
+            { id: user.id, allow: [PermissionFlagsBits.ViewChannel, PermissionFlagsBits.SendMessages] },
+            ...(settings.staff_role_id ? [{ id: settings.staff_role_id, allow: [PermissionFlagsBits.ViewChannel, PermissionFlagsBits.SendMessages] }] : [])
+          ]
+        });
+        const embed = new EmbedBuilder()
+          .setTitle('Support Ticket')
+          .setDescription(`${settings.welcome_message || 'Welcome! How can we help you?'}${reason ? `\n\n**Reason:** ${reason}` : ''}`)
+          .setColor(settings.embed_color || 0x5865F2)
+          .setFooter({ text: `Ticket ID: ${ticketNum}` });
+        await channel?.send({ content: `<@${user.id}> ${settings.staff_role_id ? `<@&${settings.staff_role_id}>` : ''}`, embeds: [embed] });
+        if (channel) await pingTicketTags(channel, guild!.id);
+        db.prepare("INSERT INTO tickets (guild_id, user_id, channel_id) VALUES (?, ?, ?)").run(guild?.id, user.id, channel?.id);
+        await interaction.followUp({ content: `Ticket created: ${channel}`, ephemeral: true });
+        await sendGuildLog(guild?.id, `[Killers Bot] Ticket created by ${user.tag} in ${channel}.`);
+      } else if (sub === 'close') {
+        if (!ticketRow) return interaction.reply({ content: 'This is not a ticket channel.', ephemeral: true });
+        if (ticketRow.status === 'closed') return interaction.reply({ content: 'This ticket is already closed.', ephemeral: true });
+        const canClose = interaction.memberPermissions?.has(PermissionFlagsBits.ManageChannels) || ticketRow.user_id === user.id || ticketRow.claimed_by === user.id;
+        if (!canClose) return interaction.reply({ content: 'Only staff, the ticket creator, or the claimer can close this ticket.', ephemeral: true });
+        db.prepare("UPDATE tickets SET status = 'closed' WHERE channel_id = ?").run(interaction.channelId);
+        await sendGuildLog(guild?.id, `[Killers Bot] Ticket closed by ${user.tag}.`);
+        await interaction.reply('Closing ticket in 5 seconds...');
+        setTimeout(() => interaction.channel?.delete().catch(() => {}), 5000);
+      } else if (sub === 'claim') {
+        if (!ticketRow) return interaction.reply({ content: 'This is not a ticket channel.', ephemeral: true });
+        const claimSettings = db.prepare("SELECT * FROM ticket_settings WHERE guild_id = ?").get(guild?.id) as any;
+        const memberAny: any = interaction.member;
+        const isStaff = interaction.memberPermissions?.has(PermissionFlagsBits.ManageChannels) || (claimSettings?.staff_role_id && memberAny?.roles?.cache?.has(claimSettings.staff_role_id));
+        if (!isStaff) return interaction.reply({ content: 'Only staff can claim tickets.', ephemeral: true });
+        if (ticketRow.claimed_by) return interaction.reply({ content: `This ticket has already been claimed by <@${ticketRow.claimed_by}>.`, ephemeral: true });
+        db.prepare("UPDATE tickets SET claimed_by = ? WHERE channel_id = ?").run(user.id, interaction.channelId);
+        await interaction.reply({ content: `<@${user.id}> claimed this ticket.` });
+        const chAny: any = interaction.channel;
+        if (chAny?.name?.startsWith('ticket-')) {
+          await chAny.setName(`claimed-${chAny.name.slice('ticket-'.length)}`).catch(() => {});
+        }
+        await sendGuildLog(guild?.id, `[Killers Bot] Ticket claimed by ${user.tag}.`);
+      } else if (sub === 'add') {
+        if (!ticketRow) return interaction.reply({ content: 'This is not a ticket channel.', ephemeral: true });
+        const targetUser = options.getUser('user')!;
+        const canAdd = interaction.memberPermissions?.has(PermissionFlagsBits.ManageChannels) || ticketRow.user_id === user.id || ticketRow.claimed_by === user.id;
+        if (!canAdd) return interaction.reply({ content: 'Only staff, the ticket creator, or the claimer can add users to this ticket.', ephemeral: true });
+        await (interaction.channel as any).permissionOverwrites.edit(targetUser.id, { ViewChannel: true, SendMessages: true }).catch(() => {});
+        await interaction.reply({ content: `Added ${targetUser} to this ticket.`, ephemeral: true });
+        await sendGuildLog(guild?.id, `[Killers Bot] ${user.tag} added ${targetUser.tag} to a ticket.`);
+      } else if (sub === 'tag') {
+        if (!interaction.memberPermissions?.has(PermissionFlagsBits.Administrator)) return interaction.reply({ content: 'Only administrators can set ticket tags.', ephemeral: true });
+        if (options.getBoolean('clear')) {
+          db.prepare("DELETE FROM ticket_tag_settings WHERE guild_id = ?").run(guild?.id);
+          return interaction.reply({ content: 'Ticket tag settings cleared. Nobody will be pinged on new tickets.', ephemeral: true });
+        }
+        const roleOpt = options.getRole('role');
+        const userOpt = options.getUser('user');
+        if (!roleOpt && !userOpt) return interaction.reply({ content: 'Provide a `role` and/or `user` to ping, or use `clear:true` to remove tagging.', ephemeral: true });
+        db.prepare("INSERT INTO ticket_tag_settings (guild_id, role_id, user_id) VALUES (?, ?, ?) ON CONFLICT(guild_id) DO UPDATE SET role_id = excluded.role_id, user_id = excluded.user_id").run(guild?.id, roleOpt?.id || null, userOpt?.id || null);
+        await interaction.reply({ content: `Ticket tags updated: ${roleOpt ? `<@&${roleOpt.id}>` : ''} ${userOpt ? `<@${userOpt.id}>` : ''} will be pinged when a ticket is created.`, ephemeral: true });
+      }
+    } else if (commandName === 'ai') {
+      const sub = options.getSubcommand();
+      if (sub === 'setupchannel') {
+        const aiChannel = options.getChannel('channel') as any;
+        if (!aiChannel || !aiChannel.isTextBased?.()) return interaction.reply({ content: 'Please choose a text channel.', ephemeral: true });
+        db.prepare("INSERT OR IGNORE INTO ai_channels (guild_id, channel_id) VALUES (?, ?)").run(guild?.id, aiChannel.id);
+        if (!aiChatEnabled) {
+          aiChatEnabled = true;
+          db.prepare("UPDATE bot_settings SET ai_chat_enabled = 1 WHERE id = 1").run();
+        }
+        await interaction.reply({ content: `AI chat is now enabled in ${aiChannel}. Send a message there and Killers Bot will reply.`, ephemeral: true });
+        await sendGuildLog(guild?.id, `[Killers Bot] AI chat enabled in #${aiChannel.name} by ${user.tag}.`);
+      } else if (sub === 'removechannel') {
+        const aiChannel = options.getChannel('channel') as any;
+        db.prepare("DELETE FROM ai_channels WHERE guild_id = ? AND channel_id = ?").run(guild?.id, aiChannel?.id);
+        await interaction.reply({ content: `AI chat disabled in ${aiChannel}.`, ephemeral: true });
+      } else if (sub === 'personalise') {
+        const instructions = options.getString('instructions')!;
+        db.prepare("INSERT INTO ai_settings (guild_id, instructions) VALUES (?, ?) ON CONFLICT(guild_id) DO UPDATE SET instructions = excluded.instructions").run(guild?.id, instructions);
+        await interaction.reply({ content: 'AI personality/instructions updated for this server.', ephemeral: true });
+      } else if (sub === 'fallback-api') {
+        const key = options.getString('key')!;
+        db.prepare("INSERT INTO ai_settings (guild_id, fallback_api_key) VALUES (?, ?) ON CONFLICT(guild_id) DO UPDATE SET fallback_api_key = excluded.fallback_api_key").run(guild?.id, key);
+        await interaction.reply({ content: 'Fallback Gemini API key saved for this server. It will be used when no GEMINI_API_KEY is set in the host .env.', ephemeral: true });
+      }
     } else {
       await interaction.reply(`Command \`${commandName}\` executed! (Implementation coming soon for all 100+ variants)`);
     }
     
     console.log(`[Killers Bot] ${user.tag} used /${commandName}`);
+    void sendGuildLog(guild?.id, `[Killers Bot] ${user.tag} used /${commandName}`);
   } catch (err: any) {
     console.error(err);
+    void sendGuildLog(guild?.id, `[Killers Bot] Error in /${commandName}: ${String(err?.message || err).slice(0, 300)}`);
     if (interaction.replied || interaction.deferred) {
       await interaction.followUp({ content: 'There was an error while executing this command!', ephemeral: true });
     } else {
