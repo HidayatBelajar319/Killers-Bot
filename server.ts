@@ -13,11 +13,12 @@ import {
   ButtonBuilder,
   ButtonStyle,
   ComponentType,
+  ChannelType,
   version as discordJsVersion
 } from "discord.js";
 import { DatabaseSync } from "node:sqlite";
 import path from "path";
-import { GoogleGenAI } from "@google/genai";
+import { GoogleGenAI, Type } from "@google/genai";
 import { fileURLToPath } from "url";
 import dotenv from "dotenv";
 
@@ -211,6 +212,13 @@ db.exec(`
     role_id TEXT,
     user_id TEXT
   );
+  CREATE TABLE IF NOT EXISTS ai_consent (
+    guild_id TEXT,
+    user_id TEXT,
+    enabled INTEGER DEFAULT 0,
+    updated_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY (guild_id, user_id)
+  );
 `);
 db.prepare("INSERT OR IGNORE INTO bot_settings (id, ai_chat_enabled) VALUES (1, 1)").run();
 let aiChatEnabled = (db.prepare("SELECT ai_chat_enabled FROM bot_settings WHERE id = 1").get() as any)?.ai_chat_enabled === 1;
@@ -255,6 +263,319 @@ async function pingTicketTags(channel: any, guildId: string) {
       await channel.send({ content: `${parts.join(" ")} — new ticket created!` }).catch(() => {});
     }
   } catch {}
+}
+
+async function ensureTextChannel(guild: any, name: string, parentId?: string | null) {
+  const existing = guild.channels.cache.find((c: any) => c.type === 0 && c.name === name);
+  if (existing) return existing;
+  return guild.channels.create({ name, type: 0, parent: parentId || null });
+}
+
+// --- AI tools: the bot acts on behalf of a consenting user (or an admin /autosetup run).
+// Every tool re-checks consent + the invoking user's own Discord permissions server-side.
+type AiToolContext = {
+  guild: any;
+  user: any;
+  invokerMember: any;
+  sourceChannelId: string;
+  adminRun?: boolean;
+  restrictChannelId?: string | null;
+  restrictCategoryId?: string | null;
+};
+
+function hasAiConsent(guildId: string, userId: string): boolean {
+  const row = db.prepare("SELECT enabled FROM ai_consent WHERE guild_id = ? AND user_id = ?").get(guildId, userId) as any;
+  return row?.enabled === 1;
+}
+
+async function requireAiToolPermission(ctx: AiToolContext, perm?: bigint): Promise<string | null> {
+  if (ctx.adminRun) return null;
+  if (!hasAiConsent(ctx.guild.id, ctx.user.id)) {
+    return "This user has not granted AI command permission. Ask them to run /ai consent enabled:true in this server first.";
+  }
+  if (perm) {
+    const member = ctx.invokerMember || (await ctx.guild.members.fetch(ctx.user.id).catch(() => null));
+    ctx.invokerMember = member;
+    if (!member?.permissions?.has(perm)) {
+      return "The user does not personally have the required permission for this action.";
+    }
+  }
+  return null;
+}
+
+function aiScopeError(ctx: AiToolContext, channelId?: string): string | null {
+  if (ctx.restrictChannelId && channelId && channelId !== ctx.restrictChannelId) {
+    return "Out of scope: this run may only modify the target channel.";
+  }
+  return null;
+}
+
+async function resolveAiTextChannel(ctx: AiToolContext, channelId?: string): Promise<any> {
+  const id = channelId || ctx.sourceChannelId;
+  const ch = ctx.guild.channels.cache.get(id) || (await ctx.guild.channels.fetch(id).catch(() => null));
+  return ch && ch.isTextBased() ? ch : null;
+}
+
+const AI_TOOLS: any[] = [
+  { name: "list_guild_structure", description: "List the server's categories, channels (id, name, topic) and roles so you can plan. Call this first when setting up or upgrading a server.", parameters: { type: Type.OBJECT, properties: {} } },
+  { name: "send_message", description: "Send a plain message to a text channel (defaults to the current channel).", parameters: { type: Type.OBJECT, properties: { channel_id: { type: Type.STRING, description: "Target channel ID (optional)" }, message: { type: Type.STRING, description: "Message text to send" } }, required: ["message"] } },
+  { name: "post_embed", description: "Post an embed message to a text channel (defaults to the current channel).", parameters: { type: Type.OBJECT, properties: { channel_id: { type: Type.STRING, description: "Target channel ID (optional)" }, title: { type: Type.STRING, description: "Embed title" }, description: { type: Type.STRING, description: "Embed body text" } }, required: ["title", "description"] } },
+  { name: "create_channel", description: "Create a text channel, optionally inside a category.", parameters: { type: Type.OBJECT, properties: { name: { type: Type.STRING, description: "Channel name" }, category_id: { type: Type.STRING, description: "Category ID to place it in (optional)" }, topic: { type: Type.STRING, description: "Channel topic (optional)" } }, required: ["name"] } },
+  { name: "edit_channel", description: "Rename a channel and/or change its topic.", parameters: { type: Type.OBJECT, properties: { channel_id: { type: Type.STRING, description: "Channel ID" }, name: { type: Type.STRING, description: "New name (optional)" }, topic: { type: Type.STRING, description: "New topic (optional)" } }, required: ["channel_id"] } },
+  { name: "create_category", description: "Create a channel category.", parameters: { type: Type.OBJECT, properties: { name: { type: Type.STRING, description: "Category name" } }, required: ["name"] } },
+  { name: "kick_member", description: "Kick a member from the server.", parameters: { type: Type.OBJECT, properties: { user_id: { type: Type.STRING, description: "User ID to kick" }, reason: { type: Type.STRING, description: "Reason (optional)" } }, required: ["user_id"] } },
+  { name: "ban_member", description: "Ban a member from the server.", parameters: { type: Type.OBJECT, properties: { user_id: { type: Type.STRING, description: "User ID to ban" }, reason: { type: Type.STRING, description: "Reason (optional)" } }, required: ["user_id"] } },
+  { name: "timeout_member", description: "Timeout a member for a number of minutes.", parameters: { type: Type.OBJECT, properties: { user_id: { type: Type.STRING, description: "User ID to timeout" }, minutes: { type: Type.NUMBER, description: "Duration in minutes" }, reason: { type: Type.STRING, description: "Reason (optional)" } }, required: ["user_id", "minutes"] } },
+  { name: "warn_member", description: "Warn a member (stored in the bot's warn system).", parameters: { type: Type.OBJECT, properties: { user_id: { type: Type.STRING, description: "User ID to warn" }, reason: { type: Type.STRING, description: "Warn reason" } }, required: ["user_id", "reason"] } },
+  { name: "clear_messages", description: "Delete recent messages in a channel (defaults to the current channel).", parameters: { type: Type.OBJECT, properties: { channel_id: { type: Type.STRING, description: "Channel ID (optional)" }, amount: { type: Type.NUMBER, description: "How many messages (1-100)" } }, required: ["amount"] } },
+  { name: "add_role", description: "Give a role to a member.", parameters: { type: Type.OBJECT, properties: { user_id: { type: Type.STRING, description: "User ID" }, role_id: { type: Type.STRING, description: "Role ID to give" } }, required: ["user_id", "role_id"] } },
+  { name: "remove_role", description: "Remove a role from a member.", parameters: { type: Type.OBJECT, properties: { user_id: { type: Type.STRING, description: "User ID" }, role_id: { type: Type.STRING, description: "Role ID to remove" } }, required: ["user_id", "role_id"] } },
+  { name: "set_slowmode", description: "Set slowmode (seconds) on a channel (defaults to the current channel).", parameters: { type: Type.OBJECT, properties: { channel_id: { type: Type.STRING, description: "Channel ID (optional)" }, seconds: { type: Type.NUMBER, description: "Slowmode seconds (0-21600)" } }, required: ["seconds"] } },
+  { name: "set_channel_lock", description: "Lock or unlock a channel for @everyone (defaults to the current channel).", parameters: { type: Type.OBJECT, properties: { channel_id: { type: Type.STRING, description: "Channel ID (optional)" }, locked: { type: Type.BOOLEAN, description: "true to lock, false to unlock" } }, required: ["locked"] } },
+  { name: "setup_logs", description: "Set the bot logs channel for this server.", parameters: { type: Type.OBJECT, properties: { channel_id: { type: Type.STRING, description: "Logs channel ID" } }, required: ["channel_id"] } },
+  { name: "setup_welcome", description: "Configure welcome messages: set the welcome channel (and message) and enable it.", parameters: { type: Type.OBJECT, properties: { channel_id: { type: Type.STRING, description: "Welcome channel ID" }, message: { type: Type.STRING, description: "Welcome message template (optional)" } }, required: ["channel_id"] } },
+  { name: "setup_leave", description: "Configure leave messages: set the leave channel (and message) and enable it.", parameters: { type: Type.OBJECT, properties: { channel_id: { type: Type.STRING, description: "Leave channel ID" }, message: { type: Type.STRING, description: "Leave message template (optional)" } }, required: ["channel_id"] } },
+  { name: "get_balance", description: "Check an economy balance (defaults to the invoking user).", parameters: { type: Type.OBJECT, properties: { user_id: { type: Type.STRING, description: "User ID (optional)" } } } },
+];
+
+async function executeAiTool(ctx: AiToolContext, name: string, args: any): Promise<any> {
+  const guild = ctx.guild;
+  try {
+    switch (name) {
+      case "list_guild_structure": {
+        const denied = await requireAiToolPermission(ctx);
+        if (denied) return { error: denied };
+        const categories = guild.channels.cache
+          .filter((c: any) => c.type === ChannelType.GuildCategory)
+          .map((c: any) => ({
+            id: c.id,
+            name: c.name,
+            channels: guild.channels.cache
+              .filter((x: any) => x.parentId === c.id && x.type === ChannelType.GuildText)
+              .first(30)
+              .map((x: any) => ({ id: x.id, name: x.name, topic: x.topic || undefined })),
+          }));
+        const uncategorized = guild.channels.cache
+          .filter((c: any) => c.type === ChannelType.GuildText && !c.parentId)
+          .first(30)
+          .map((c: any) => ({ id: c.id, name: c.name, topic: c.topic || undefined }));
+        const roles = guild.roles.cache
+          .filter((r: any) => r.id !== guild.id)
+          .map((r: any) => ({ id: r.id, name: r.name }))
+          .slice(0, 60);
+        return { categories, uncategorized_channels: uncategorized, roles };
+      }
+      case "send_message": {
+        const denied = await requireAiToolPermission(ctx);
+        if (denied) return { error: denied };
+        const scopeErr = aiScopeError(ctx, args.channel_id);
+        if (scopeErr) return { error: scopeErr };
+        const ch = await resolveAiTextChannel(ctx, args.channel_id);
+        if (!ch) return { error: "Channel not found or not a text channel." };
+        await ch.send({ content: String(args.message || "").slice(0, 1900) });
+        return { success: true, channel: ch.name };
+      }
+      case "post_embed": {
+        const denied = await requireAiToolPermission(ctx);
+        if (denied) return { error: denied };
+        const scopeErr = aiScopeError(ctx, args.channel_id);
+        if (scopeErr) return { error: scopeErr };
+        const ch = await resolveAiTextChannel(ctx, args.channel_id);
+        if (!ch) return { error: "Channel not found or not a text channel." };
+        const embed = new EmbedBuilder()
+          .setTitle(String(args.title || "📢 Announcement").slice(0, 256))
+          .setDescription(String(args.description || "").slice(0, 4000))
+          .setColor(0x5865F2)
+          .setFooter({ text: DEVELOPER_FOOTER })
+          .setTimestamp();
+        await ch.send({ embeds: [embed] });
+        return { success: true, channel: ch.name };
+      }
+      case "create_channel": {
+        const denied = await requireAiToolPermission(ctx, PermissionFlagsBits.ManageChannels);
+        if (denied) return { error: denied };
+        if (ctx.restrictChannelId) return { error: "Out of scope: this run may only modify the target channel, creating channels is not allowed." };
+        let parentId: string | null = args.category_id || null;
+        if (ctx.restrictCategoryId) {
+          if (parentId && parentId !== ctx.restrictCategoryId) return { error: "Out of scope: channels must be created inside the target category." };
+          parentId = ctx.restrictCategoryId;
+        }
+        const ch = await guild.channels.create({ name: String(args.name).slice(0, 100), type: ChannelType.GuildText, parent: parentId, topic: args.topic ? String(args.topic).slice(0, 1024) : undefined });
+        return { success: true, channel_id: ch.id, channel: ch.name };
+      }
+      case "edit_channel": {
+        const denied = await requireAiToolPermission(ctx, PermissionFlagsBits.ManageChannels);
+        if (denied) return { error: denied };
+        const scopeErr = aiScopeError(ctx, args.channel_id);
+        if (scopeErr) return { error: scopeErr };
+        const ch = guild.channels.cache.get(args.channel_id) || (await guild.channels.fetch(args.channel_id).catch(() => null));
+        if (!ch) return { error: "Channel not found." };
+        if (ctx.restrictCategoryId && ch.parentId !== ctx.restrictCategoryId) return { error: "Out of scope: channel is not in the target category." };
+        const patch: any = {};
+        if (args.name) patch.name = String(args.name).slice(0, 100);
+        if (args.topic !== undefined) patch.topic = String(args.topic).slice(0, 1024);
+        await ch.edit(patch);
+        return { success: true, channel_id: ch.id, channel: ch.name };
+      }
+      case "create_category": {
+        const denied = await requireAiToolPermission(ctx, PermissionFlagsBits.ManageChannels);
+        if (denied) return { error: denied };
+        if (ctx.restrictChannelId || ctx.restrictCategoryId) return { error: "Out of scope: creating categories is not allowed in this run." };
+        const cat = await guild.channels.create({ name: String(args.name).slice(0, 100), type: ChannelType.GuildCategory });
+        return { success: true, category_id: cat.id, category: cat.name };
+      }
+      case "kick_member":
+      case "ban_member":
+      case "timeout_member":
+      case "warn_member": {
+        const perm = name === "kick_member" ? PermissionFlagsBits.KickMembers : name === "ban_member" ? PermissionFlagsBits.BanMembers : PermissionFlagsBits.ModerateMembers;
+        const denied = await requireAiToolPermission(ctx, perm);
+        if (denied) return { error: denied };
+        const targetId = String(args.user_id);
+        if (targetId === guild.ownerId) return { error: "Cannot punish the server owner." };
+        if (targetId === client.user?.id) return { error: "Cannot punish the bot itself." };
+        if (targetId === ctx.user.id) return { error: "Cannot punish yourself." };
+        const member = await guild.members.fetch(targetId).catch(() => null);
+        if (!member) return { error: "Member not found in this server." };
+        const reason = String(args.reason || `via Killers Bot AI at ${ctx.user.tag}'s request`).slice(0, 500);
+        if (name === "kick_member") {
+          await member.kick(reason);
+          return { success: true, action: "kicked", user: member.user.tag };
+        }
+        if (name === "ban_member") {
+          await member.ban({ reason });
+          return { success: true, action: "banned", user: member.user.tag };
+        }
+        if (name === "timeout_member") {
+          const minutes = Math.max(1, Math.min(40320, Math.floor(Number(args.minutes) || 0)));
+          if (!minutes) return { error: "minutes must be a number." };
+          await member.timeout(minutes * 60 * 1000, reason);
+          return { success: true, action: "timed out", user: member.user.tag, minutes };
+        }
+        db.prepare("INSERT INTO warns (guild_id, user_id, reason, moderator_id) VALUES (?, ?, ?, ?)").run(guild.id, targetId, reason, ctx.user.id);
+        return { success: true, action: "warned", user: member.user.tag };
+      }
+      case "clear_messages": {
+        const denied = await requireAiToolPermission(ctx, PermissionFlagsBits.ManageMessages);
+        if (denied) return { error: denied };
+        const scopeErr = aiScopeError(ctx, args.channel_id);
+        if (scopeErr) return { error: scopeErr };
+        const ch = await resolveAiTextChannel(ctx, args.channel_id);
+        if (!ch || typeof ch.bulkDelete !== "function") return { error: "Channel not found or messages cannot be deleted there." };
+        const amount = Math.max(1, Math.min(100, Math.floor(Number(args.amount) || 0)));
+        if (!amount) return { error: "amount must be a number between 1 and 100." };
+        const deleted = await ch.bulkDelete(amount, true).catch(() => null);
+        return { success: true, deleted: deleted ? deleted.size : 0, channel: ch.name };
+      }
+      case "add_role":
+      case "remove_role": {
+        const denied = await requireAiToolPermission(ctx, PermissionFlagsBits.ManageRoles);
+        if (denied) return { error: denied };
+        const member = await guild.members.fetch(String(args.user_id)).catch(() => null);
+        const role = await guild.roles.fetch(String(args.role_id)).catch(() => null);
+        if (!member) return { error: "Member not found in this server." };
+        if (!role) return { error: "Role not found." };
+        if (name === "add_role") await member.roles.add(role.id);
+        else await member.roles.remove(role.id);
+        return { success: true, action: name === "add_role" ? "role added" : "role removed", user: member.user.tag, role: role.name };
+      }
+      case "set_slowmode": {
+        const denied = await requireAiToolPermission(ctx, PermissionFlagsBits.ManageChannels);
+        if (denied) return { error: denied };
+        const scopeErr = aiScopeError(ctx, args.channel_id);
+        if (scopeErr) return { error: scopeErr };
+        const ch = await resolveAiTextChannel(ctx, args.channel_id);
+        if (!ch || typeof ch.setRateLimitPerUser !== "function") return { error: "Channel not found." };
+        const seconds = Math.max(0, Math.min(21600, Math.floor(Number(args.seconds) || 0)));
+        await ch.setRateLimitPerUser(seconds);
+        return { success: true, channel: ch.name, slowmode_seconds: seconds };
+      }
+      case "set_channel_lock": {
+        const denied = await requireAiToolPermission(ctx, PermissionFlagsBits.ManageChannels);
+        if (denied) return { error: denied };
+        const scopeErr = aiScopeError(ctx, args.channel_id);
+        if (scopeErr) return { error: scopeErr };
+        const ch = await resolveAiTextChannel(ctx, args.channel_id);
+        if (!ch) return { error: "Channel not found." };
+        await ch.permissionOverwrites.edit(guild.roles.everyone, { SendMessages: !args.locked });
+        return { success: true, channel: ch.name, locked: !!args.locked };
+      }
+      case "setup_logs": {
+        const denied = await requireAiToolPermission(ctx, PermissionFlagsBits.Administrator);
+        if (denied) return { error: denied };
+        const ch = await resolveAiTextChannel(ctx, args.channel_id);
+        if (!ch) return { error: "Channel not found or not a text channel." };
+        db.prepare("INSERT INTO guild_logs (guild_id, channel_id) VALUES (?, ?) ON CONFLICT(guild_id) DO UPDATE SET channel_id = excluded.channel_id").run(guild.id, ch.id);
+        return { success: true, logs_channel: ch.name };
+      }
+      case "setup_welcome":
+      case "setup_leave": {
+        const denied = await requireAiToolPermission(ctx, PermissionFlagsBits.Administrator);
+        if (denied) return { error: denied };
+        const ch = await resolveAiTextChannel(ctx, args.channel_id);
+        if (!ch) return { error: "Channel not found or not a text channel." };
+        const existing = db.prepare("SELECT * FROM greet_leave_settings WHERE guild_id = ?").get(guild.id) as any;
+        if (name === "setup_welcome") {
+          const msg = args.message ? String(args.message) : existing?.welcome_message || "Welcome {user} to {server}! You are member #{membercount}";
+          db.prepare("INSERT INTO greet_leave_settings (guild_id, welcome_channel_id, welcome_message, welcome_enabled) VALUES (?, ?, ?, 1) ON CONFLICT(guild_id) DO UPDATE SET welcome_channel_id = excluded.welcome_channel_id, welcome_message = excluded.welcome_message, welcome_enabled = 1").run(guild.id, ch.id, msg);
+          return { success: true, welcome_channel: ch.name };
+        }
+        const msg = args.message ? String(args.message) : existing?.leave_message || "{username} has left the server. They joined at {joindate}.";
+        db.prepare("INSERT INTO greet_leave_settings (guild_id, leave_channel_id, leave_message, leave_enabled) VALUES (?, ?, ?, 1) ON CONFLICT(guild_id) DO UPDATE SET leave_channel_id = excluded.leave_channel_id, leave_message = excluded.leave_message, leave_enabled = 1").run(guild.id, ch.id, msg);
+        return { success: true, leave_channel: ch.name };
+      }
+      case "get_balance": {
+        const denied = await requireAiToolPermission(ctx);
+        if (denied) return { error: denied };
+        const targetId = String(args.user_id || ctx.user.id);
+        if (targetId !== ctx.user.id && !ctx.adminRun) {
+          const permDenied = await requireAiToolPermission(ctx, PermissionFlagsBits.ManageGuild);
+          if (permDenied) return { error: "You can only check your own balance." };
+        }
+        const row = db.prepare("SELECT balance FROM economy WHERE user_id = ? AND guild_id = ?").get(targetId, guild.id) as any;
+        return { balance: row?.balance || 0, user_id: targetId };
+      }
+      default:
+        return { error: `Unknown tool: ${name}` };
+    }
+  } catch (e: any) {
+    return { error: String(e?.message || e).slice(0, 300) };
+  }
+}
+
+async function runAiConversation(ctx: AiToolContext, userPrompt: string, systemExtra?: string): Promise<string> {
+  const guildSettings = db.prepare("SELECT instructions, fallback_api_key FROM ai_settings WHERE guild_id = ?").get(ctx.guild.id) as any;
+  const apiKey = GEMINI_API_KEY || guildSettings?.fallback_api_key || "";
+  if (!apiKey) throw new Error("No Gemini API key configured (set GEMINI_API_KEY in the host .env or use /ai fallback-api).");
+  const baseInstruction = guildSettings?.instructions || "Your name is Killers Bot. You are a friendly, helpful person chatting in a Discord server. Keep your responses natural, concise, and human-like. Don't use too many emojis.";
+  const toolGuidance = `\n\nYou have tools to run Discord actions on behalf of the user. Server-side checks enforce consent and the user's own permissions for every tool call. ${ctx.adminRun ? "This run was started by a server administrator via /autosetup, so your setup tools are authorized for this task." : "Only call action tools when the user actually asks you to do something (for example 'kick X', 'create a channel'). If a tool returns an error, honestly explain it and never claim success. If the error says consent is missing, tell the user to run /ai consent enabled:true."}${systemExtra ? `\n\n${systemExtra}` : ""}`;
+  const ai = getAI(apiKey);
+  let contents: any = userPrompt;
+  let lastText = "";
+  for (let i = 0; i < 4; i++) {
+    const resp: any = await ai.models.generateContent({
+      model,
+      contents,
+      config: {
+        systemInstruction: baseInstruction + toolGuidance,
+        tools: [{ functionDeclarations: AI_TOOLS }],
+      },
+    });
+    const parts: any[] = resp.candidates?.[0]?.content?.parts || [];
+    const fcPart = parts.find((p: any) => p.functionCall);
+    if (!fcPart) {
+      lastText = resp.text || "";
+      break;
+    }
+    const fc = fcPart.functionCall;
+    const result = await executeAiTool(ctx, fc.name, fc.args || {});
+    contents = [
+      { role: "user", parts: [{ text: userPrompt }] },
+      { role: "model", parts },
+      { role: "user", parts: [{ functionResponse: { name: fc.name, response: { result } } }] },
+    ];
+  }
+  return lastText || "Done — I ran the requested action(s).";
 }
 
 const nukeCounters = new Map<string, { [userId: string]: { [action: string]: number } }>();
@@ -414,11 +735,19 @@ const commandDefinitions: any[] = [
     .addSubcommand(s => s.setName('add').setDescription('Add a user to the current ticket').addUserOption(o => o.setName('user').setDescription('The user to add').setRequired(true)))
     .addSubcommand(s => s.setName('tag').setDescription('Set who gets pinged when a ticket is created (admin)').addRoleOption(o => o.setName('role').setDescription('Role to ping')).addUserOption(o => o.setName('user').setDescription('User to ping')).addBooleanOption(o => o.setName('clear').setDescription('Clear the current tag settings')))
     .addSubcommand(s => s.setName('information').setDescription('Get information/help about tickets commands')),
+  new SlashCommandBuilder().setName('ai-consent').setDescription('Grant/revoke AI permission to run commands as you (per-user opt-in)').addBooleanOption(o => o.setName('enabled').setDescription('Enable or disable AI command permission for yourself').setRequired(true)),
   new SlashCommandBuilder().setName('ai').setDescription('AI chat commands').setDefaultMemberPermissions(PermissionFlagsBits.Administrator)
     .addSubcommand(s => s.setName('setupchannel').setDescription('Enable AI chat in a specific channel').addChannelOption(o => o.setName('channel').setDescription('The channel').setRequired(true)))
     .addSubcommand(s => s.setName('removechannel').setDescription('Disable AI chat in a channel').addChannelOption(o => o.setName('channel').setDescription('The channel').setRequired(true)))
     .addSubcommand(s => s.setName('personalise').setDescription('Set the AI system instructions/personality for this server').addStringOption(o => o.setName('instructions').setDescription('How the AI should behave').setRequired(true)))
     .addSubcommand(s => s.setName('fallback-api').setDescription('Set a fallback Gemini API key for this server').addStringOption(o => o.setName('key').setDescription('Your Google Gemini API key').setRequired(true))),
+  new SlashCommandBuilder().setName('autosetup').setDescription('AI-powered server setup and upgrades').setDefaultMemberPermissions(PermissionFlagsBits.Administrator)
+    .addSubcommand(s => s.setName('logs').setDescription('Create/setup the bot logs channel'))
+    .addSubcommand(s => s.setName('announcement').setDescription('Create/setup the announcements channel'))
+    .addSubcommand(s => s.setName('welcome').setDescription('Create/setup the welcome channel and message').addStringOption(o => o.setName('message').setDescription('Custom welcome message (optional)')))
+    .addSubcommand(s => s.setName('leave').setDescription('Create/setup the leave channel and message').addStringOption(o => o.setName('message').setDescription('Custom leave message (optional)')))
+    .addSubcommand(s => s.setName('channel').setDescription('Create a channel (optionally with an AI-written intro)').addStringOption(o => o.setName('name').setDescription('Channel name').setRequired(true)).addChannelOption(o => o.setName('category').setDescription('Category to place it in').addChannelTypes(ChannelType.GuildCategory)).addStringOption(o => o.setName('topic').setDescription('Channel topic')).addStringOption(o => o.setName('instructions').setDescription('Instructions for the AI intro message')))
+    .addSubcommand(s => s.setName('upgrade').setDescription('Let the AI upgrade/setup a channel, category, or the whole server').addStringOption(o => o.setName('scope').setDescription('What to upgrade').setRequired(true).addChoices({ name: 'Channel', value: 'channel' }, { name: 'Category', value: 'category' }, { name: 'Whole Server', value: 'server' })).addChannelOption(o => o.setName('channel').setDescription('Target channel (scope: channel)')).addChannelOption(o => o.setName('category').setDescription('Target category (scope: category)').addChannelTypes(ChannelType.GuildCategory)).addStringOption(o => o.setName('goal').setDescription('Optional goal/instructions for the AI'))),
   new SlashCommandBuilder().setName('ai-toggle').setDescription('Toggle AI chat feature').addBooleanOption(o => o.setName('enabled').setDescription('Enable or disable AI chat').setRequired(true)).setDefaultMemberPermissions(PermissionFlagsBits.Administrator),
 ];
 
@@ -618,17 +947,16 @@ client.on(Events.MessageCreate, async (message) => {
 
   if (aiChatEnabled && aiChannelRow && effectiveAiKey) {
     try {
-      const ai = getAI(effectiveAiKey);
-      const response = await ai.models.generateContent({
-        model: model,
-        contents: message.content,
-        config: {
-          systemInstruction: aiGuildSettings?.instructions || "Your name is Killers Bot. You are a friendly, helpful person chatting in a Discord server. Keep your responses natural, concise, and human-like. Don't use too many emojis.",
-        }
-      });
-
-      if (response.text) {
-        await message.reply(response.text);
+      const invokerMember = message.member || (await message.guild.members.fetch(message.author.id).catch(() => null));
+      const toolCtx: AiToolContext = {
+        guild: message.guild,
+        user: message.author,
+        invokerMember,
+        sourceChannelId: message.channel.id,
+      };
+      const replyText = await runAiConversation(toolCtx, message.content);
+      if (replyText) {
+        await message.reply(replyText.slice(0, 1900));
       }
     } catch (error) {
       console.error("AI Chat Error:", error);
@@ -1328,7 +1656,7 @@ client.on(Events.InteractionCreate, async (interaction) => {
           .setColor(0x5865F2),
         new EmbedBuilder()
           .setTitle('⚙️ Utility & Misc Commands')
-          .setDescription('`/serverinfo`, `/userinfo`, `/avatar`, `/uptime`, `/invite`, `/poll`, `/msg`, `/ai-toggle`, `/stats`, `/setup logs`, `/announcement help/create/edit/getid`, `/tickets information/create/close/claim/add/tag`, `/ai setupchannel/personalise/fallback-api`')
+          .setDescription('`/serverinfo`, `/userinfo`, `/avatar`, `/uptime`, `/invite`, `/poll`, `/msg`, `/ai-toggle`, `/stats`, `/setup logs`, `/announcement help/create/edit/getid`, `/tickets information/create/close/claim/add/tag`, `/ai setupchannel/personalise/fallback-api`, `/ai-consent`, `/autosetup logs/announcement/welcome/leave/channel/upgrade`')
           .addFields(
             { name: 'Details', value: 'Useful tools and information about the bot and server.' }
           )
@@ -1580,6 +1908,10 @@ client.on(Events.InteractionCreate, async (interaction) => {
         )
         .setColor(0x000000);
       await interaction.reply({ embeds: [embed] });
+    } else if (commandName === 'ai-consent') {
+      const consentEnabled = options.getBoolean('enabled')!;
+      db.prepare("INSERT INTO ai_consent (guild_id, user_id, enabled) VALUES (?, ?, ?) ON CONFLICT(guild_id, user_id) DO UPDATE SET enabled = excluded.enabled, updated_at = CURRENT_TIMESTAMP").run(guild?.id, user.id, consentEnabled ? 1 : 0);
+      await interaction.reply({ content: consentEnabled ? 'Granted: the AI may now run commands on your behalf in this server — but only actions you personally have permission for (e.g. it can only kick if you can kick). Run `/ai-consent enabled:false` anytime to revoke.' : 'Revoked: the AI will no longer run commands on your behalf in this server.', ephemeral: true });
     } else if (commandName === 'ai-toggle') {
       const enabled = options.getBoolean('enabled')!;
       aiChatEnabled = enabled;
@@ -1773,6 +2105,122 @@ client.on(Events.InteractionCreate, async (interaction) => {
         const key = options.getString('key')!;
         db.prepare("INSERT INTO ai_settings (guild_id, fallback_api_key) VALUES (?, ?) ON CONFLICT(guild_id) DO UPDATE SET fallback_api_key = excluded.fallback_api_key").run(guild?.id, key);
         await interaction.reply({ content: 'Fallback Gemini API key saved for this server. It will be used when no GEMINI_API_KEY is set in the host .env.', ephemeral: true });
+      }
+    } else if (commandName === 'autosetup') {
+      await interaction.deferReply({ ephemeral: true });
+      const sub = options.getSubcommand();
+      if (sub === 'logs') {
+        const ch = await ensureTextChannel(guild, 'bot-logs');
+        db.prepare("INSERT INTO guild_logs (guild_id, channel_id) VALUES (?, ?) ON CONFLICT(guild_id) DO UPDATE SET channel_id = excluded.channel_id").run(guild?.id, ch.id);
+        await interaction.followUp({ content: `Bot logs channel ready: ${ch}. Bot logs will be posted there.`, ephemeral: true });
+        await sendGuildLog(guild?.id, `[Killers Bot] Logs channel set up by ${user.tag} via /autosetup.`);
+      } else if (sub === 'announcement') {
+        const ch = await ensureTextChannel(guild, 'announcements');
+        let hasIntro = false;
+        try {
+          const recent = await ch.messages.fetch({ limit: 5 });
+          hasIntro = recent.some((m: any) => m.author.id === client.user?.id && m.embeds?.[0]?.title === '📢 Announcements');
+        } catch {}
+        if (!hasIntro) {
+          const embed = new EmbedBuilder()
+            .setTitle('📢 Announcements')
+            .setDescription('All official announcements for this server will be posted here. Stay tuned!')
+            .setColor(0x5865F2)
+            .setFooter({ text: DEVELOPER_FOOTER })
+            .setTimestamp();
+          await ch.send({ embeds: [embed] }).catch(() => {});
+        }
+        await interaction.followUp({ content: `Announcements channel ready: ${ch}. Use \`/announcement create channel:#announcements message:<text>\` to post announcements.`, ephemeral: true });
+      } else if (sub === 'welcome') {
+        const ch = await ensureTextChannel(guild, 'welcome');
+        const customMsg = options.getString('message');
+        const existing = db.prepare("SELECT welcome_message FROM greet_leave_settings WHERE guild_id = ?").get(guild?.id) as any;
+        const msg = customMsg || existing?.welcome_message || 'Welcome {user} to {server}! You are member #{membercount}';
+        db.prepare("INSERT INTO greet_leave_settings (guild_id, welcome_channel_id, welcome_message, welcome_enabled) VALUES (?, ?, ?, 1) ON CONFLICT(guild_id) DO UPDATE SET welcome_channel_id = excluded.welcome_channel_id, welcome_message = excluded.welcome_message, welcome_enabled = 1").run(guild?.id, ch.id, msg);
+        await interaction.followUp({ content: `Welcome messages enabled in ${ch}.`, ephemeral: true });
+        await sendGuildLog(guild?.id, `[Killers Bot] Welcome setup complete in #${ch.name}.`);
+      } else if (sub === 'leave') {
+        const ch = await ensureTextChannel(guild, 'leave');
+        const customMsg = options.getString('message');
+        const existing = db.prepare("SELECT leave_message FROM greet_leave_settings WHERE guild_id = ?").get(guild?.id) as any;
+        const msg = customMsg || existing?.leave_message || '{username} has left the server. They joined at {joindate}.';
+        db.prepare("INSERT INTO greet_leave_settings (guild_id, leave_channel_id, leave_message, leave_enabled) VALUES (?, ?, ?, 1) ON CONFLICT(guild_id) DO UPDATE SET leave_channel_id = excluded.leave_channel_id, leave_message = excluded.leave_message, leave_enabled = 1").run(guild?.id, ch.id, msg);
+        await interaction.followUp({ content: `Leave messages enabled in ${ch}.`, ephemeral: true });
+        await sendGuildLog(guild?.id, `[Killers Bot] Leave setup complete in #${ch.name}.`);
+      } else if (sub === 'channel') {
+        const channelName = options.getString('name')!;
+        const categoryOpt: any = options.getChannel('category');
+        const topicOpt = options.getString('topic');
+        const instructions = options.getString('instructions');
+        const ch = await guild?.channels.create({ name: channelName, type: ChannelType.GuildText, parent: categoryOpt?.id || null, topic: topicOpt || undefined });
+        if (ch) {
+          let intro = '';
+          const guildAiSettings = db.prepare("SELECT fallback_api_key FROM ai_settings WHERE guild_id = ?").get(guild?.id) as any;
+          const key = GEMINI_API_KEY || guildAiSettings?.fallback_api_key || '';
+          if (instructions && key) {
+            try {
+              const ai = getAI(key);
+              const resp: any = await ai.models.generateContent({
+                model,
+                contents: `Write a short, friendly Discord intro/info message for a new channel named "${channelName}" in the server "${guild?.name}". ${instructions}`,
+                config: { systemInstruction: "You write concise Discord channel welcome messages. Plain text, no markdown headers." },
+              });
+              intro = resp?.text || '';
+            } catch {}
+          }
+          const embed = new EmbedBuilder()
+            .setTitle(`Welcome to #${channelName}`)
+            .setDescription(intro || `Welcome to #${channelName}! This channel was created by Killers Bot autosetup.`)
+            .setColor(0x5865F2)
+            .setFooter({ text: DEVELOPER_FOOTER })
+            .setTimestamp();
+          await ch.send({ embeds: [embed] }).catch(() => {});
+          await interaction.followUp({ content: `Channel created: ${ch}`, ephemeral: true });
+          await sendGuildLog(guild?.id, `[Killers Bot] Channel #${channelName} created by ${user.tag} via /autosetup.`);
+        }
+      } else if (sub === 'upgrade') {
+        const scope = options.getString('scope')!;
+        const targetChannel: any = options.getChannel('channel');
+        const targetCategory: any = options.getChannel('category');
+        const goal = options.getString('goal') || '';
+        if (scope === 'channel' && !targetChannel) {
+          await interaction.followUp({ content: 'Pick a target channel for scope:channel.', ephemeral: true });
+          return;
+        }
+        if (scope === 'category' && !targetCategory) {
+          await interaction.followUp({ content: 'Pick a target category for scope:category.', ephemeral: true });
+          return;
+        }
+        const guildAiSettings = db.prepare("SELECT fallback_api_key FROM ai_settings WHERE guild_id = ?").get(guild?.id) as any;
+        const key = GEMINI_API_KEY || guildAiSettings?.fallback_api_key || '';
+        if (!key) {
+          await interaction.followUp({ content: 'AI upgrade needs a Gemini key: set GEMINI_API_KEY in the host .env or run /ai fallback-api first.', ephemeral: true });
+          return;
+        }
+        const toolCtx: AiToolContext = {
+          guild,
+          user,
+          invokerMember: interaction.member,
+          sourceChannelId: interaction.channelId,
+          adminRun: true,
+          restrictChannelId: scope === 'channel' ? targetChannel.id : null,
+          restrictCategoryId: scope === 'category' ? targetCategory.id : null,
+        };
+        let prompt = '';
+        if (scope === 'server') {
+          prompt = `You are setting up/upgrading this ENTIRE Discord server "${guild?.name}" using your tools. First call list_guild_structure to see what already exists, then work step by step: create/reuse categories and channels (for example announcements, rules/info, welcome, leave, bot-logs, general chat), improve names/topics where needed, wire up bot features with setup_logs / setup_welcome / setup_leave, and post polished info embeds (post_embed) in the new channels. Reuse existing channels instead of duplicating them. Goal from the admin: ${goal || 'Create a clean, welcoming community layout.'} Finish with a short summary of everything you changed.`;
+        } else if (scope === 'channel') {
+          prompt = `Upgrade ONLY the channel #${targetChannel.name} (${targetChannel.id}) in this server. Call list_guild_structure first if needed. Improve the channel name/topic if they are generic, and post one polished info/welcome embed in that channel explaining its purpose. Do not modify any other channel. Goal from the admin: ${goal || 'Make this channel look professional and welcoming.'} Finish with a short summary.`;
+        } else {
+          prompt = `Upgrade ONLY the category "${targetCategory.name}" (${targetCategory.id}) in this server. Call list_guild_structure first. Ensure the category has the standard channels it needs — ${goal || 'announcements, rules/info, welcome, bot-logs, and a general chat channel'} — creating any that are missing inside this category, improving names/topics, and posting info embeds where useful. Do not touch channels outside this category. Finish with a short summary of everything you changed.`;
+        }
+        try {
+          const summary = await runAiConversation(toolCtx, prompt);
+          await interaction.followUp({ content: `Autosetup upgrade (${scope}) finished:\n${summary.slice(0, 1500)}`, ephemeral: true });
+          await sendGuildLog(guild?.id, `[Killers Bot] Autosetup upgrade (${scope}) by ${user.tag}: ${summary.slice(0, 300)}`);
+        } catch (e: any) {
+          await interaction.followUp({ content: `Autosetup upgrade failed: ${String(e?.message || e).slice(0, 500)}`, ephemeral: true });
+        }
       }
     } else {
       await interaction.reply(`Command \`${commandName}\` executed! (Implementation coming soon for all 100+ variants)`);

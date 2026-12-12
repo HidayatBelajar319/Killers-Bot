@@ -81,3 +81,37 @@ Run `/help` in Discord for the in-bot help pages. Highlights: `/ping`, `/kick`, 
 `/leaderboard`, `/ticket-setup`, `/antinuke setup`, `/setwelcomechannel`,
 `/togglewelcome`, `/ai-toggle`, plus fun/interaction commands (`/hug`, `/joke`,
 `/8ball`, ...) and more.
+
+## Announcements, tickets & logs
+
+- `/setup logs channel:` mirrors bot activity (command usage, errors, ticket and
+  announcement events) into a channel you pick; `/setup logs-off` disables it.
+- `/announcement help|create|edit|getid` posts and manages embed announcements
+  (each one gets a numeric ID you can reuse for edits).
+- `/tickets create|close|claim|add|tag|information` — ticket channels with staff
+  claiming, adding users, and role/user tags that get pinged on new tickets.
+
+## AI chat that can act + autosetup
+
+AI is **off by default**. An admin enables it in a channel with
+`/ai setupchannel channel:`, can set the server's AI personality with
+`/ai personalise instructions:` and a per-server fallback Gemini key with
+`/ai fallback-api key:` (used only when the host `.env` has no `GEMINI_API_KEY`).
+
+In an AI channel, the bot can also *run actions for a user* (kick/ban/timeout/warn,
+clear messages, lock/slowmode channels, give/remove roles, create/edit
+channels/categories, post messages/embeds, check balances) — but only when:
+
+1. the user has opted in with `/ai-consent enabled:true`, and
+2. the user personally has the Discord permission for that action.
+
+Every tool call is re-checked server-side; the bot executes with its own account
+(Discord bots cannot literally impersonate users), so role hierarchy still applies.
+
+`/autosetup` (admin only) builds server structure: `logs`, `announcement`,
+`welcome`, and `leave` create and wire up those channels/features; `channel name:`
+creates a channel (optionally with an AI-written intro); and
+`upgrade scope:channel|category|server` lets the AI plan and perform the setup
+with its tools — restricted to the target channel/category when one is picked.
+The fallback key and consent settings are stored in `bot_data.db` (gitignored) —
+keep your host files private.
